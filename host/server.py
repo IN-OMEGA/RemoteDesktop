@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 import argparse
 import asyncio
 import ctypes
@@ -6,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import sys
 import subprocess
@@ -27,15 +29,20 @@ from host.audio import LoopbackTrack
 from host.encoder import DesktopEncoder, probe_nvenc
 from host.remote_input import RemoteInput
 from host.host_ui import HostUI
-from host.configuration import PROFILES, stream_profile
+from host.configuration import PROFILES, stream_profile, adapt_profile
 from host.display import display_info
 from host.code_store import CodeStore
 from host.password_auth import PasswordAuth
+from host.request_limit import RequestLimit
+from host.web_auth import WebAuth, SESSION_COOKIE, VISITOR_COOKIE, COOKIE_AGE
 from host.clipboard_sync import WindowsClipboard,validate_text
+from host.single_instance import SingleInstance
 from host.lan_signaling import with_lan_candidates
 from host.session_gate import SessionGate
+from host import updater
 from host.tunnel_stream import run_stream
-from host.desktop_actions import DesktopActions
+from host.game_stream import run_game_stream
+from host.desktop_actions import DesktopActions, prefer_high_performance
 from host.public_tunnel import QuickTunnel
 from host.link_mailer import MailSettings,LinkMailer
 
@@ -46,6 +53,7 @@ class State:
     def __init__(self,native_path=None,code_store=None):
         self.native_path=native_path or (BASE/'native'/'RemoteCoreCapture.dll' if getattr(sys,'frozen',False) else BASE/'build'/'RemoteCoreCapture.dll')
         self.password_auth=PasswordAuth()
+        self.snapshot_lock=threading.Lock()
         self.clipboard=WindowsClipboard()
         self.code_store=code_store
         self.token=code_store.load_or_create() if code_store is not None else secrets.token_urlsafe(18)
@@ -64,11 +72,13 @@ class State:
         self.control_ws=None
         self.stream_tasks=[]
         self.session_id=''
+        self.web_session=''
+        self.web_page=None
         self.video=None
         self.audio=None
         self.loop=None
-        self.gamepad_status='Non initialisé — pilote ViGEmBus facultatif'
-        self.audio_status='Inactif'
+        self.gamepad_status='Not initialized — ViGEmBus driver optional'
+        self.audio_status='Inactive'
         self.metrics={}
         self.reset_metrics()
         self.input=RemoteInput(self)
@@ -92,9 +102,9 @@ class State:
         self.desktop_setup_task=None
         self.public_tunnel=None
         self.public_url=''
-        self.public_status='Désactivé'
+        self.public_status='Disabled'
         self.link_mailer=None
-        self.mail_status='E-mail non configuré'
+        self.mail_status='Email not configured'
 
     async def session_connected(self):
         identity=self.session_id
@@ -121,6 +131,9 @@ class State:
         return code
 
     def reset_metrics(self):
+        with self.snapshot_lock:self._reset_metrics()
+
+    def _reset_metrics(self):
         self.metrics=dict(frames=0,source_frames=0,source_skipped=0,pacing_missed=0,capture_ms=0,
                           encoded=0,encode_ms=0,encoded_bytes=0,audio_frames=0,audio_dropped=0)
         if hasattr(self,'rate_history'):self.rate_history.clear()
@@ -161,6 +174,8 @@ class State:
         self.active=False
         self.input.release()
         self.session_id=''
+        self.web_session=''
+        self.web_page=None
         self.setup_desktop=False
         pc,self.pc=self.pc,None
         ws,self.ws=self.ws,None
@@ -183,12 +198,15 @@ class State:
             task=self.desktop_setup_task
             await asyncio.shield(task)
             if self.desktop_setup_task is task:self.desktop_setup_task=None
-        if self.desktop_actions:
+        if self.desktop_actions and not getattr(self,'shared_desktop',False):
             for message in await asyncio.to_thread(self.desktop_actions.restore):self.error(message)
         self.peer=''
-        self.audio_status='Inactif'
+        self.audio_status='Inactive'
 
     def snapshot(self):
+        with self.snapshot_lock:return self._snapshot()
+
+    def _snapshot(self):
         now=time.monotonic()
         if not self.rate_history or now-self.rate_history[-1][0]>.2:
             self.rate_history.append((now,self.metrics['frames'],self.metrics['encoded'],self.metrics['encoded_bytes']))
@@ -219,14 +237,19 @@ class State:
                       profile=self.profile_name,quality=self.profile.get('quality','performance'),
                       codec_profile=self.codec_profile,display=display_info(),uptime=round(now-self.started),
                       gpu_encode_utilization=self.gpu_utilization,
-                      copy_path=('D3D11 NV12 GPU → RAM partagée → NVENC' if self.metrics.get('pixel_format')=='nv12' else 'DXGI BGRA → RAM → conversion YUV → NVENC') if self.encoder=='h264_nvenc' else 'DXGI → RAM → libx264',
+                      copy_path=('D3D11 NV12 GPU → shared RAM → NVENC' if self.metrics.get('pixel_format')=='nv12' else 'DXGI BGRA → RAM → YUV conversion → NVENC') if self.encoder=='h264_nvenc' else 'DXGI → RAM → libx264',
                       windows=platform.platform(),mail_status=self.mail_status)
         self.last_snapshot=(now,self.metrics['frames'],self.metrics['encoded'],self.metrics['encoded_bytes'])
         return result
 
 
 def create_app(state,ui):
-    gate=SessionGate(state)
+    primary=state
+    admin=getattr(state,'admin_state',None)
+    gate=SessionGate(primary)
+    admin_gate=SessionGate(admin) if admin else None
+    encoder_state=ContextVar('encoder_state',default=primary)
+    exam_message='All connections are temporarily closed until further notice. Reason: Test.'
     # Advertise H.264 High as well as Baseline; the selected encoder profile follows SDP.
     # Level asymmetry lets receivers negotiate their own decoder level.
     base=next(c for c in CODECS['video'] if c.mimeType.lower()=='video/h264')
@@ -241,30 +264,126 @@ def create_app(state,ui):
         if codec.mimeType.lower()=='video/h264':
             identifier=codec.parameters.get('profile-level-id','')
             profile='high' if identifier.startswith('64') else 'main' if identifier.startswith('4d') else 'baseline'
-            return DesktopEncoder(state,profile)
+            return DesktopEncoder(encoder_state.get(),profile)
         return original(codec)
     sender_module.get_encoder=make_encoder
+
+    browser_auth=getattr(state,'web_auth',None)
+    page_requests=RequestLimit(seconds=10,per_network=20,total=150)
+    login_requests=RequestLimit(seconds=60,per_network=5,total=30)
+
+    def secure_cookie(request):
+        return request.secure or request.host.lower().split(':')[0].endswith('.trycloudflare.com')
+
+    def browser_session(request):
+        return request.cookies.get(SESSION_COOKIE,'')
+
+    def authenticated(request,authorization='',access=''):
+        if browser_auth:
+            token=browser_session(request)
+            return browser_auth.valid(token) and not browser_auth.exam_blocks(token,visitor_cookie(request))
+        return gate.authenticated(authorization,access)
+
+    def request_state(request):
+        if admin and browser_auth.is_admin(browser_session(request)):
+            return admin,admin_gate
+        return primary,gate
+
+    def bind_browser(request,state):
+        if browser_auth:
+            state.web_session=browser_session(request)
+            state.web_page=(visitor_cookie(request),browser_page(request))
+
+    def browser_page(request):
+        if request.headers.get('Upgrade','').lower()=='websocket':
+            return request.query.get('page','')
+        return request.headers.get('X-Nexus-Page','')
+
+    def visitor_cookie(request):
+        visitor=request.cookies.get(VISITOR_COOKIE,'')
+        return visitor if re.fullmatch(r'[A-Za-z0-9_-]{32}',visitor) else ''
+
+    def visitor_problem(result):
+        return {
+            'full': (503,'All device slots are in use. Try again when one becomes available.'),
+            'kicked': (403,'This device was blocked for 15 minutes. You can close this tab.'),
+            'duplicate': (409,'Nexus View is already open in another tab in this browser.'),
+            'missing': (409,'Your slot expired. Reload the page to reconnect.'),
+        }[result]
 
     @web.middleware
     async def security(request,handler):
         # Proxies/LAN aliases may rewrite Host while keeping the browser's Origin.
         # APIs use explicit Bearer secrets, never ambient cookies. Authenticate first.
         # No CORS wildcard: the browser still calls APIs through its own origin.
-        if request.path in ('/api/stream','/api/control') and request.headers.get('Upgrade','').lower()=='websocket':
+        if browser_auth:
+            limiter=None
+            if request.path=='/' and request.method=='GET':
+                limiter=page_requests
+            elif request.path=='/api/login' and request.method=='POST':
+                limiter=login_requests
+            if limiter:
+                retry_after=limiter.retry_after(browser_auth.client_ip(request))
+                if retry_after:
+                    return web.Response(status=429,text=f'Too many requests. Try again in {retry_after} seconds.',
+                                        headers={'Retry-After':str(retry_after),'Cache-Control':'no-store'})
+            scheme='https' if secure_cookie(request) else 'http'
+            origin=request.headers.get('Origin')
+            if (origin and origin!=f'{scheme}://{request.host}') or request.headers.get('Sec-Fetch-Site')=='cross-site' and request.method!='GET':
+                raise web.HTTPForbidden(text='Origin not allowed')
+            signed_in=authenticated(request)
+            visitor=visitor_cookie(request)
+            if request.path=='/':
+                if request.method not in ('GET','HEAD'):raise web.HTTPMethodNotAllowed(request.method,('GET','HEAD'))
+                if request.method=='HEAD':
+                    return web.FileResponse(BASE/'web'/'login.html',headers={'Cache-Control':'no-store'})
+                visitor=visitor or secrets.token_urlsafe(24)
+                result=browser_auth.admit(request,visitor,create=True,navigation=True)
+                if result!='ok':
+                    status,message=visitor_problem(result)
+                    retry_script='<script src="/presence.js" defer></script>' if result=='duplicate' else ''
+                    response=web.Response(status=status,content_type='text/html',text=(
+                        '<!doctype html><html lang="en"><meta charset="utf-8">'
+                        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                        '<title>Nexus View</title><link rel="stylesheet" href="/style.css">'
+                        f'{retry_script}<body data-duplicate="{result}">'
+                        '<main class="login-main"><section class="panel login-panel">'
+                        f'<h1>Access unavailable</h1><p>{message}</p><a href="/">Try again</a></section></main></body></html>'))
+                else:
+                    response=web.FileResponse(BASE/'web'/('index.html' if signed_in else 'login.html'))
+                    response.set_cookie(VISITOR_COOKIE,visitor,max_age=COOKIE_AGE,
+                                        secure=secure_cookie(request),httponly=True,samesite='Strict')
+                    if signed_in:
+                        response.set_cookie(SESSION_COOKIE,browser_session(request),max_age=COOKIE_AGE,
+                                            secure=secure_cookie(request),httponly=True,samesite='Strict')
+            else:
+                public=request.path in ('/api/login','/api/exam','/api/presence','/api/presence/release','/login.js','/presence.js','/style.css','/assets/nexus.ico','/assets/nexus-emblem.png')
+                if not public and not signed_in:
+                    if browser_auth.exam_blocks(browser_session(request),visitor):
+                        return web.Response(status=423,text=exam_message,headers={'Cache-Control':'no-store'})
+                    raise web.HTTPUnauthorized(text='Sign-in required')
+                if request.path.startswith('/api/') and request.path not in ('/api/exam','/api/presence','/api/presence/release'):
+                    result=browser_auth.admit(request,visitor,page=browser_page(request),verify_page=True)
+                    if result!='ok':
+                        status,message=visitor_problem(result)
+                        response=web.Response(status=status,text=message)
+                    else:response=await handler(request)
+                else:response=await handler(request)
+        elif request.path in ('/api/stream','/api/control') and request.headers.get('Upgrade','').lower()=='websocket':
             pass  # The first WebSocket message authenticates before any resources/session changes.
         elif request.path=='/api/unlock':
             pass  # Credentials are checked by the handler, including behind HTTPS proxies.
         elif request.path.startswith('/api/'):
             value=request.headers.get('Authorization','')
             if not secrets.compare_digest(value.encode('utf-8'),('Bearer '+state.token).encode('utf-8')):
-                raise web.HTTPUnauthorized(text='Code de connexion incorrect')
+                raise web.HTTPUnauthorized(text='Incorrect connection code')
             if not state.password_auth.valid(request.headers.get('X-Nexus-Access','')):
-                raise web.HTTPUnauthorized(text='Mot de passe requis ou accès expiré')
+                raise web.HTTPUnauthorized(text='Password required or access expired')
         else:
             origin=request.headers.get('Origin')
             if origin and origin!=f'{request.scheme}://{request.host}':
-                raise web.HTTPForbidden(text='Origine refusée')
-        response=await handler(request)
+                raise web.HTTPForbidden(text='Origin not allowed')
+        if not browser_auth:response=await handler(request)
         response.headers['Cache-Control']='no-store'
         response.headers['X-Content-Type-Options']='nosniff'
         response.headers['X-Frame-Options']='DENY'
@@ -277,7 +396,7 @@ def create_app(state,ui):
     async def index(request):return web.FileResponse(BASE/'web'/'index.html')
     async def asset(request):
         name=request.match_info['name']
-        if name not in ('app.js','controls.js','tools.js','keyboard.js','playback.js','clipboard.js','style.css','manifest.webmanifest'):raise web.HTTPNotFound()
+        if name not in ('app.js','controls.js','tools.js','keyboard.js','playback.js','clipboard.js','game.js','style.css','manifest.webmanifest','login.js','presence.js'):raise web.HTTPNotFound()
         return web.FileResponse(BASE/'web'/name)
     async def brand_asset(request):
         name=request.match_info['name']
@@ -288,46 +407,118 @@ def create_app(state,ui):
         if name not in ('SpaceGrotesk.ttf','OFL.txt'):raise web.HTTPNotFound()
         return web.FileResponse(BASE/'web'/'fonts'/name)
     async def unlock(request):
+        if browser_auth:raise web.HTTPNotFound()
         if not state.password_auth.reserve_attempt():
-            raise web.HTTPTooManyRequests(text='Trop de tentatives. Réessayez dans une minute.')
+            raise web.HTTPTooManyRequests(text='Too many attempts. Try again in one minute.')
         data=await request.json()
-        if not isinstance(data,dict):raise web.HTTPBadRequest(text='Requête invalide')
+        if not isinstance(data,dict):raise web.HTTPBadRequest(text='Invalid request')
         code=data.get('code');password=data.get('password')
         code_ok=isinstance(code,str) and secrets.compare_digest(code.encode(),state.token.encode())
         password_ok=await asyncio.to_thread(state.password_auth.verify,password)
         if not code_ok or not password_ok:
-            raise web.HTTPUnauthorized(text='Code ou mot de passe incorrect')
+            raise web.HTTPUnauthorized(text='Incorrect code or password')
         return web.json_response({'access':state.password_auth.issue()})
 
+    async def login(request):
+        if not browser_auth:raise web.HTTPNotFound()
+        try:data=await request.json()
+        except (ValueError,TypeError):raise web.HTTPBadRequest(text='Invalid request')
+        if not isinstance(data,dict):raise web.HTTPBadRequest(text='Invalid request')
+        mode=data.get('mode','nothing')
+        name=data.get('name','')
+        if mode not in ('nothing','exam') or not isinstance(name,str) or len(name)>80:
+            raise web.HTTPBadRequest(text='Invalid name or mode.')
+        token=await asyncio.to_thread(browser_auth.login,data.get('username'),data.get('password'),
+                                      browser_auth.details(request),visitor_cookie(request),browser_page(request),
+                                      mode=mode,name=name.strip())
+        if not token and browser_auth.exam_blocks(browser_session(request),visitor_cookie(request)):
+            return web.Response(status=423,text=exam_message,headers={'Cache-Control':'no-store'})
+        if not token:raise web.HTTPUnauthorized(text='Incorrect username or password')
+        response=web.json_response({'ok':True})
+        response.set_cookie(SESSION_COOKIE,token,max_age=COOKIE_AGE,secure=secure_cookie(request),httponly=True,samesite='Strict')
+        return response
+
+    async def exam_status(request):
+        if not browser_auth:raise web.HTTPNotFound()
+        blocked=browser_auth.exam_blocks(browser_session(request),visitor_cookie(request))
+        return web.json_response({'blocked':blocked,'message':exam_message if blocked else ''})
+
+    async def logout(request):
+        state,_=request_state(request)
+        if not browser_auth:raise web.HTTPNotFound()
+        token=browser_session(request)
+        browser_auth.end_exam(token,visitor_cookie(request))
+        await asyncio.to_thread(browser_auth.revoke,browser_auth.key(token))
+        if getattr(state,'web_session','')==token:await state.disconnect()
+        response=web.json_response({'ok':True})
+        response.del_cookie(SESSION_COOKIE,secure=secure_cookie(request),httponly=True,samesite='Strict')
+        return response
+
+    async def presence(request):
+        if not browser_auth:raise web.HTTPNotFound()
+        try:data=await request.json()
+        except (ValueError,TypeError):raise web.HTTPBadRequest(text='Invalid request')
+        if not isinstance(data,dict):raise web.HTTPBadRequest(text='Invalid request')
+        fields=('screen','viewport','timezone','platform','browser','device','network')
+        details={field:data[field][:120] for field in fields if isinstance(data.get(field),str)}
+        page=data.get('page','')
+        if not isinstance(page,str) or not re.fullmatch(r'[a-f0-9]{32}',page):
+            raise web.HTTPBadRequest(text='Invalid tab ID')
+        visitor=visitor_cookie(request)
+        result=browser_auth.admit(request,visitor,create=bool(visitor),page=page,details=details)
+        if result!='ok':
+            status,message=visitor_problem(result)
+            return web.json_response({'reason':result,'message':message},status=status)
+        return web.json_response({'signed_in':authenticated(request)})
+
+    async def release_presence(request):
+        if not browser_auth:raise web.HTTPNotFound()
+        page=await request.text()
+        if re.fullmatch(r'[a-f0-9]{32}',page):
+            browser_auth.release_page(visitor_cookie(request),page)
+        return web.Response(status=204)
+
     async def status(request):
-        return web.json_response({**state.snapshot(),'ice_servers':state.ice_servers,'tunnel_required':bool(request.headers.get('Forwarded') or request.headers.get('X-Forwarded-For'))})
+        state,_=request_state(request)
+        metrics=await asyncio.to_thread(state.snapshot)
+        return web.json_response({**metrics,'ice_servers':state.ice_servers,'tunnel_required':bool(request.headers.get('Forwarded') or request.headers.get('X-Forwarded-For'))})
     async def profiles(request):return web.json_response({k:{**v,'verified':False} for k,v in PROFILES.items()})
     async def client_state(request):
         data=await request.json()
         if not isinstance(data,dict):raise web.HTTPBadRequest()
-        allowed=('event','connection','ice','signaling','width','height','paused','ready','error','frames','time','transport')
+        allowed=('event','connection','ice','signaling','width','height','paused','ready','error','frames','time','transport','renderer','decode_ms','decode_queue','decoder_dropped')
         clean={key:str(data[key])[:80] for key in allowed if key in data}
         logging.info('Client peer=%s agent=%s status=%s',request.remote,request.headers.get('User-Agent','')[:160],json.dumps(clean,ensure_ascii=True))
         return web.json_response({'ok':True})
 
     async def offer(request):
+        state,gate=request_state(request)
+        encoder_state.set(state)
         params=await request.json()
-        if not isinstance(params,dict):raise web.HTTPBadRequest(text='Requête JSON invalide')
+        if not isinstance(params,dict):raise web.HTTPBadRequest(text='Invalid JSON request')
         name=params.get('profile','1080p60')
-        if not isinstance(name,str) or name not in PROFILES:raise web.HTTPBadRequest(text='Profil invalide')
+        if not isinstance(name,str) or name not in PROFILES:raise web.HTTPBadRequest(text='Invalid profile')
         try:profile=stream_profile(name,params.get('bitrate_mbps'),params.get('quality'))
         except (ValueError,TypeError,OverflowError) as exc:raise web.HTTPBadRequest(text=str(exc))
         safari=params.get('compatibility')=='safari' or any(v in request.headers.get('User-Agent','') for v in ('iPhone','iPad','iPod'))
         if safari:
+            fps=min(profile['fps'],60)
             profile.update(width=min(profile['width'],1280),height=min(profile['height'],720),
-                           fps=min(profile['fps'],30),bitrate=min(profile['bitrate'],8_000_000),h264_level=31)
-        if params.get('type')!='offer' or not isinstance(params.get('sdp'),str):raise web.HTTPBadRequest(text='Offre SDP invalide')
+                           fps=fps,bitrate=min(profile['bitrate'],8_000_000),h264_level=32 if fps>30 else 31)
+        profile['fps_ceiling']=profile['fps']
+        try:adapt_profile(profile,params.get('adaptation',0))
+        except ValueError as exc:raise web.HTTPBadRequest(text=str(exc))
+        if params.get('type')!='offer' or not isinstance(params.get('sdp'),str):raise web.HTTPBadRequest(text='Invalid SDP offer')
         identity=gate.client_id(params.get('client_id'))
-        if not await ui.approve(request.remote,name):raise web.HTTPForbidden(text='Connexion refusée : les connexions sont désactivées sur le PC hôte.')
-        async with gate.admit(identity,request.headers.get('Authorization',''),request.headers.get('X-Nexus-Access','')):
+        if not await ui.approve(request.remote,name):raise web.HTTPForbidden(text='Connection refused: desktop connections are disabled on the host PC.')
+        def check():
+            return authenticated(request,request.headers.get('Authorization',''),request.headers.get('X-Nexus-Access','')) and (
+                not browser_auth or browser_auth.owns_page(visitor_cookie(request),browser_page(request)))
+        async with gate.admit(identity,check=check):
             try:
+                bind_browser(request,state)
                 state.profile=profile;state.profile_name=name
-                state.setup_desktop=params.get('prepare_desktop') is True
+                state.setup_desktop=state is primary and params.get('prepare_desktop') is True
                 state.reset_metrics();state.last_snapshot=(time.monotonic(),0,0,0)
                 state.encoder='h264_nvenc' if state.nvenc['available'] else 'libx264'
                 state.epoch=time.perf_counter()
@@ -338,7 +529,7 @@ def create_app(state,ui):
                 async def expire_disconnect():
                     await asyncio.sleep(12)
                     if state.pc is pc and pc.connectionState=='disconnected':
-                        state.error('Réseau interrompu pendant 12 secondes : session fermée.')
+                        state.error('Session closed after a 12-second network interruption.')
                         await state.disconnect()
 
                 @pc.on('connectionstatechange')
@@ -361,7 +552,7 @@ def create_app(state,ui):
                     if channel.label!='commands':return
                     @channel.on('message')
                     def message(data):
-                        if state.pc is not pc or not isinstance(data,str) or len(data)>4096:return
+                        if state.pc is not pc or browser_auth and not check() or not isinstance(data,str) or len(data)>4096:return
                         try:
                             event=json.loads(data)
                             if event.get('type')=='ping':
@@ -383,6 +574,9 @@ def create_app(state,ui):
                     proxied=bool(request.headers.get('Forwarded') or request.headers.get('X-Forwarded-For')))
                 logging.info('Offer peer=%s safari=%s direct_lan_candidates=%d',request.remote,safari,lan_count)
                 await pc.setRemoteDescription(RTCSessionDescription(sdp=remote_sdp,type='offer'))
+                if state.pc is not pc or not check():
+                    await pc.close()
+                    raise web.HTTPUnauthorized(text='The host PC closed the session.')
                 state.video=DesktopTrack(state)
                 pc.addTrack(state.video)
                 if params.get('audio',True):
@@ -390,51 +584,71 @@ def create_app(state,ui):
                     pc.addTrack(state.audio)
                 answer=await pc.createAnswer()
                 await pc.setLocalDescription(answer)
-                if state.pc is not pc or not secrets.compare_digest(request.headers.get('Authorization','').encode(),('Bearer '+state.token).encode()):
+                if state.pc is not pc or not check():
                     await pc.close()
-                    raise web.HTTPUnauthorized(text='Le code a changé. Utilisez le nouveau code du PC hôte.')
-                return web.json_response({'sdp':pc.localDescription.sdp,'type':pc.localDescription.type,'session_id':state.session_id})
+                    raise web.HTTPUnauthorized(text='The code has changed. Use the new code from the host PC.')
+                return web.json_response({'sdp':pc.localDescription.sdp,'type':pc.localDescription.type,
+                                          'session_id':state.session_id,'fps_ceiling':profile['fps_ceiling']})
             except web.HTTPException:raise
             except Exception as exc:
+                logging.exception('WebRTC initialization failed')
                 state.error(str(exc));await state.disconnect()
-                raise web.HTTPBadRequest(text='Initialisation impossible : '+str(exc))
+                raise web.HTTPBadRequest(text='Initialization failed: '+str(exc))
 
     async def disconnect(request):
-        if not secrets.compare_digest(request.headers.get('X-Nexus-Session',''),state.session_id) or not state.session_id:
+        state,_=request_state(request)
+        token=browser_session(request)
+        visitor=visitor_cookie(request)
+        if browser_auth and not state.session_id:
+            browser_auth.end_exam(token,visitor)
+            return web.json_response({'ok':True})
+        if browser_auth and token!=state.web_session:raise web.HTTPForbidden()
+        identity=request.headers.get('X-Nexus-Session','')
+        if not secrets.compare_digest(identity,state.session_id) or not state.session_id:
             return web.json_response({'ok':True,'replaced':True})
+        if browser_auth:browser_auth.end_exam(token,visitor)
         await state.disconnect()
         return web.json_response({'ok':True})
 
     async def tunnel(request):
+        state,gate=request_state(request)
         ws=web.WebSocketResponse(heartbeat=15,max_msg_size=8192,compress=False)
         await ws.prepare(request)
         try:
             params=await asyncio.wait_for(ws.receive_json(),10)
-            if not isinstance(params,dict):raise ValueError('Requête invalide')
+            if not isinstance(params,dict):raise ValueError('Invalid request')
             token=params.pop('token','')
-            if not isinstance(token,str) or not gate.authenticated('Bearer '+token,params.get('access','')):
-                await ws.send_json({'type':'error','message':'Code de connexion incorrect'})
+            def check():
+                return isinstance(token,str) and authenticated(request,'Bearer '+token,params.get('access',''))
+            if not check():
+                await ws.send_json({'type':'error','message':'Incorrect connection code'})
                 await ws.close(code=4003);return ws
             identity=gate.client_id(params.get('client_id'))
             name=params.get('profile','1080p60')
-            if not isinstance(name,str) or name not in PROFILES:raise ValueError('Profil invalide')
+            if not isinstance(name,str) or name not in PROFILES:raise ValueError('Invalid profile')
             profile=stream_profile(name,params.get('bitrate_mbps'),params.get('quality'))
             mobile=params.get('compatibility')=='safari' or any(v in request.headers.get('User-Agent','') for v in ('iPhone','iPad','iPod'))
             # TCP needs bounded bandwidth and frame rates to avoid a growing latency queue.
             profile.update(width=min(profile['width'],1280 if mobile else 1920),
                            height=min(profile['height'],720 if mobile else 1080),
-                           fps=min(profile['fps'],30 if mobile else 60),bitrate=min(profile['bitrate'],6_000_000 if mobile else 20_000_000),
+                           fps=min(profile['fps'],60),bitrate=min(profile['bitrate'],6_000_000 if mobile else 20_000_000),
                            codec_profile='baseline' if mobile else 'high')
-            if not await ui.approve(request.remote,name):raise ValueError('Connexions désactivées sur le PC hôte.')
-            async with gate.admit(identity,'Bearer '+token,params.get('access','')):
+            profile['fps_ceiling']=profile['fps']
+            adapt_profile(profile,params.get('adaptation',0))
+            if not await ui.approve(request.remote,name):raise ValueError('Desktop connections are disabled on the host PC.')
+            async with gate.admit(identity,check=check):
+                bind_browser(request,state)
                 state.profile=profile;state.profile_name=name;state.reset_metrics()
-                state.setup_desktop=params.get('prepare_desktop') is True
+                state.setup_desktop=state is primary and params.get('prepare_desktop') is True
                 state.epoch=time.perf_counter();state.peer=request.remote
                 state.encoder='h264_nvenc' if state.nvenc['available'] else 'libx264'
                 state.ws=ws
-                state.stream_tasks=[asyncio.create_task(run_stream(state,ws,bool(params.get('audio',True))))]
+                game_mode=params.get('renderer')=='webcodecs' and not mobile
+                if game_mode and params.get('video_profile')=='baseline':state.profile['codec_profile']='baseline'
+                streamer=run_game_stream if game_mode else run_stream
+                state.stream_tasks=[asyncio.create_task(streamer(state,ws,bool(params.get('audio',True))))]
             async for msg in ws:
-                if state.ws is not ws:break
+                if state.ws is not ws or browser_auth and not check():break
                 if msg.type!=web.WSMsgType.TEXT:continue
                 try:
                     event=json.loads(msg.data)
@@ -446,19 +660,30 @@ def create_app(state,ui):
                 except (ValueError,TypeError,KeyError,OverflowError):pass
         except (ValueError,TypeError,asyncio.TimeoutError,web.HTTPException) as exc:
             if not ws.closed:
-                await ws.send_json({'type':'error','message':str(exc) or 'Authentification expirée'})
+                await ws.send_json({'type':'error','message':str(exc) or 'Authentication expired'})
                 await ws.close(code=4003)
         finally:
             if state.ws is ws:await state.disconnect()
         return ws
 
-    async def maintenance():
+    async def maintenance(state,check_gpu):
         count=0
         while True:
             await asyncio.sleep(.5)
+            if browser_auth and state.web_session:
+                page=getattr(state,'web_page',None)
+                if not browser_auth.valid(state.web_session) or page and browser_auth.exam_blocks(state.web_session,page[0]):
+                    await state.disconnect()
+                elif page:
+                    ws=getattr(state,'ws',None)
+                    pc=getattr(state,'pc',None)
+                    stream_alive=(ws is not None and not ws.closed) or (pc is not None and pc.connectionState=='connected')
+                    owns_page=(browser_auth.keep_stream_page_alive(*page,state.web_session) if stream_alive
+                               else browser_auth.owns_page(*page))
+                    if not owns_page:await state.disconnect()
             if time.monotonic()-state.input.last>2:state.input.release()
             count+=1
-            if count%4==0:
+            if check_gpu and count%4==0:
                 def utilization():
                     try:
                         r=subprocess.run(['nvidia-smi','--query-gpu=utilization.encoder','--format=csv,noheader,nounits'],
@@ -468,23 +693,41 @@ def create_app(state,ui):
                 state.gpu_utilization=await asyncio.to_thread(utilization)
 
     async def desktop_action(request):
+        state,_=request_state(request)
+        if browser_auth and browser_session(request)!=state.web_session:raise web.HTTPForbidden()
         if not state.control_allowed or not state.session_id or request.headers.get('X-Nexus-Session','')!=state.session_id:
-            raise web.HTTPForbidden(text='Session de contrôle inactive ou remplacée')
+            raise web.HTTPForbidden(text='Control session inactive or replaced')
         params=await request.json()
         action=params.get('action') if isinstance(params,dict) else None
-        if action not in ('cmd','classroom'):raise web.HTTPBadRequest(text='Action non autorisée')
-        if not state.desktop_actions:raise web.HTTPServiceUnavailable(text='Actions Windows indisponibles')
-        try:await asyncio.to_thread(state.desktop_actions.launch,action)
+        if action not in ('cmd','classroom','taskbar-state','taskbar-toggle','set-scale'):raise web.HTTPBadRequest(text='Action not allowed')
+        if not state.desktop_actions:raise web.HTTPServiceUnavailable(text='Windows actions unavailable')
+        try:
+            if action=='set-scale':
+                percent=params.get('scale')
+                if type(percent) is not int or percent not in (100,125,150):
+                    raise web.HTTPBadRequest(text='Choose 100%, 125%, or 150% display scaling.')
+                if primary.desktop_setup_task:
+                    await asyncio.shield(primary.desktop_setup_task)
+                if not state.control_allowed or request.headers.get('X-Nexus-Session')!=state.session_id:
+                    raise web.HTTPForbidden(text='Control session inactive or replaced')
+                scale=await asyncio.to_thread(state.desktop_actions.set_display_scale,percent)
+                return web.json_response({'scale':scale})
+            if action.startswith('taskbar-'):
+                locked=await asyncio.to_thread(state.desktop_actions.taskbar,toggle=action=='taskbar-toggle')
+                return web.json_response({'taskbar_locked':locked})
+            await asyncio.to_thread(state.desktop_actions.launch,action)
         except (OSError,RuntimeError) as exc:raise web.HTTPBadRequest(text=str(exc))
         return web.json_response({'ok':True})
 
     async def clipboard(request):
+        state,_=request_state(request)
+        if browser_auth and browser_session(request)!=state.web_session:raise web.HTTPForbidden()
         if not state.control_allowed or not state.session_id or request.headers.get('X-Nexus-Session','')!=state.session_id:
-            raise web.HTTPForbidden(text='Session de contrôle inactive ou remplacée')
+            raise web.HTTPForbidden(text='Control session inactive or replaced')
         try:
             if request.method=='GET':return web.json_response(state.clipboard.snapshot(request.query.get('since')))
             data=await request.json()
-            if not isinstance(data,dict):raise ValueError('Requête invalide')
+            if not isinstance(data,dict):raise ValueError('Invalid request')
             sequence=state.clipboard.set_text(validate_text(data.get('text')))
             if data.get('paste') is True:
                 held=bool(state.input.keys.intersection({'ControlLeft','ControlRight'}))
@@ -493,24 +736,26 @@ def create_app(state,ui):
                 if not held:state.input.key('ControlLeft',False)
             return web.json_response({'sequence':sequence})
         except (ValueError,UnicodeError) as exc:raise web.HTTPBadRequest(text=str(exc))
-        except OSError:raise web.HTTPServiceUnavailable(text='Presse-papiers occupé. Réessayez.')
+        except OSError:raise web.HTTPServiceUnavailable(text='Clipboard is busy. Try again.')
 
     async def control_socket(request):
+        state,_=request_state(request)
         ws=web.WebSocketResponse(heartbeat=10,max_msg_size=8192,compress=False)
         await ws.prepare(request)
         try:
             auth=await asyncio.wait_for(ws.receive_json(),10)
-            if not isinstance(auth,dict):raise ValueError('Authentification invalide')
-            token=auth.get('token');identity=auth.get('session_id')
-            if not isinstance(token,str) or not gate.authenticated('Bearer '+token,auth.get('access','')):raise ValueError('Code incorrect')
+            if not isinstance(auth,dict):raise ValueError('Invalid authentication')
+            token=auth.get('token','');identity=auth.get('session_id')
+            if not isinstance(token,str) or not authenticated(request,'Bearer '+token,auth.get('access','')):raise ValueError('Authentication required')
+            if browser_auth and browser_session(request)!=state.web_session:raise ValueError('Session replaced or ended')
             if not isinstance(identity,str) or not state.session_id or not secrets.compare_digest(identity,state.session_id):
-                raise ValueError('Session remplacée ou terminée')
-            if state.ws is None:raise ValueError('Aucun flux tunnel actif')
+                raise ValueError('Session replaced or ended')
+            if state.ws is None:raise ValueError('No active tunnel stream')
             previous=state.control_ws;state.control_ws=ws
             if previous and not previous.closed:await previous.close(code=4001)
             await ws.send_json({'type':'control-ready','session_id':identity})
             async for msg in ws:
-                if state.control_ws is not ws or state.session_id!=identity:break
+                if state.control_ws is not ws or state.session_id!=identity or browser_auth and not authenticated(request):break
                 if msg.type!=web.WSMsgType.TEXT:continue
                 try:
                     event=json.loads(msg.data)
@@ -529,17 +774,29 @@ def create_app(state,ui):
 
     async def startup(app):
         state.loop=asyncio.get_running_loop()
-        app['watchdog']=asyncio.create_task(maintenance())
+        app['watchdogs']=[asyncio.create_task(maintenance(primary,True))]
+        if admin:
+            admin.loop=state.loop
+            app['watchdogs'].append(asyncio.create_task(maintenance(admin,False)))
     async def cleanup(app):
-        app['watchdog'].cancel()
+        for task in app['watchdogs']:task.cancel()
+        await asyncio.gather(*app['watchdogs'],return_exceptions=True)
+        if admin:
+            await admin.disconnect()
+            admin.clipboard.close()
         await state.disconnect()
         if getattr(state,'clipboard',None):state.clipboard.close()
     app.on_startup.append(startup);app.on_cleanup.append(cleanup)
     app.router.add_get('/',index)
-    app.router.add_get('/{name:app.js|controls.js|tools.js|keyboard.js|playback.js|clipboard.js|style.css|manifest.webmanifest}',asset)
+    app.router.add_get('/{name:app.js|controls.js|tools.js|keyboard.js|playback.js|clipboard.js|game.js|style.css|manifest.webmanifest|login.js|presence.js}',asset)
     app.router.add_get('/assets/{name}',brand_asset)
     app.router.add_get('/fonts/{name}',font_asset)
     app.router.add_post('/api/unlock',unlock)
+    app.router.add_post('/api/login',login)
+    app.router.add_get('/api/exam',exam_status)
+    app.router.add_post('/api/logout',logout)
+    app.router.add_post('/api/presence',presence)
+    app.router.add_post('/api/presence/release',release_presence)
     app.router.add_get('/api/status',status)
     app.router.add_get('/api/profiles',profiles)
     app.router.add_post('/api/client-state',client_state)
@@ -560,7 +817,7 @@ async def serve(state,ui,bind,port,stop):
         await web.TCPSite(runner,bind,port).start()
         state.server_ready=True
         if state.public_tunnel:await state.public_tunnel.start()
-        logging.info('Interface prête : http://localhost:%d',port)
+        logging.info('Interface ready: http://localhost:%d',port)
         while not stop.is_set():await asyncio.sleep(.2)
     finally:
         state.server_ready=False
@@ -570,37 +827,71 @@ async def serve(state,ui,bind,port,stop):
 
 
 def main():
-    parser=argparse.ArgumentParser(description='Nexus View — partage de bureau par code privé')
-    parser.add_argument('--bind',default='0.0.0.0',help='LAN par défaut ; 127.0.0.1 pour le mode local uniquement')
+    parser=argparse.ArgumentParser(description='Nexus View — desktop sharing with a private code')
+    parser.add_argument('--bind',default='0.0.0.0',help='LAN by default; use 127.0.0.1 for local-only mode')
     parser.add_argument('--port',type=int,default=8080)
-    parser.add_argument('--tray',action='store_true',help='Démarrer dans la zone de notification')
-    parser.add_argument('--no-tunnel',action='store_true',help='Désactiver le lien Internet Cloudflare')
+    parser.add_argument('--tray',action='store_true',help='Start in the system tray')
+    parser.add_argument('--no-tunnel',action='store_true',help='Disable the Cloudflare public link')
     args=parser.parse_args()
+    try:instance=SingleInstance()
+    except OSError:
+        ctypes.windll.user32.MessageBoxW(None,'Could not check whether Nexus View is already running.','Nexus View',0x10)
+        return
+    if not instance.primary:
+        ctypes.windll.user32.MessageBoxW(None,'Nexus View is already running. Look for its icon in the system tray.','Nexus View',0x40)
+        return
     ctypes.windll.user32.SetProcessDPIAware()
     log_dir=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'NexusView'
     log_dir.mkdir(parents=True,exist_ok=True)
     logging.basicConfig(level=logging.INFO,filename=log_dir/'host.log',encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
+    if getattr(sys,'frozen',False) and not updater.handed_off():
+        try:
+            update=updater.find_update(log_dir)
+            if update:
+                instance.close()
+                try:
+                    updater.launch_update(update)
+                    return
+                except OSError:
+                    instance=SingleInstance()
+                    if not instance.primary:return
+                    raise
+        except OSError:
+            logging.exception('Could not load the Nexus View update')
     try:
         state=State(code_store=CodeStore())
-        state.password_auth=PasswordAuth(log_dir/'remote-password.bin')
+        state.web_auth=WebAuth(log_dir/'web-auth.bin')
+        state.admin_state=State(native_path=state.native_path)
     except Exception as exc:
-        ctypes.windll.user32.MessageBoxW(None,'Impossible de charger le code enregistré. Aucun nouveau code n’a été généré.\n\n'+str(exc),'Nexus View',0x10)
+        ctypes.windll.user32.MessageBoxW(None,'Could not load the saved code. No new code was generated.\n\n'+str(exc),'Nexus View',0x10)
         return
     state.desktop_actions=DesktopActions(state.native_path)
+    state.admin_state.desktop_actions=state.desktop_actions
+    state.admin_state.shared_desktop=True
+    state.input.other=state.admin_state.input
+    state.admin_state.input.other=state.input
+    state.admin_state.input.physical_keys=state.input.physical_keys
+    for startup_action in (
+        lambda:prefer_high_performance(state.process),
+        lambda:state.desktop_actions.taskbar(locked=True),
+    ):
+        try:startup_action()
+        except (OSError,RuntimeError,psutil.Error) as exc:state.error(str(exc))
     try:
         paths=[]
         if os.environ.get('NEXUS_ENV_FILE'):paths.append(Path(os.environ['NEXUS_ENV_FILE']))
         if getattr(sys,'frozen',False):paths.append(Path(sys.executable).parent/'.env')
         paths.extend([Path.cwd()/'.env',Path(__file__).resolve().parent.parent/'.env'])
-        cache=log_dir/'mail-settings.bin';settings=MailSettings.load(paths,cache)
+        cache=state.mail_cache=log_dir/'mail-settings.bin';settings=MailSettings.load(paths,cache)
         if settings:
             state.link_mailer=LinkMailer(state,settings,cache)
-            state.mail_status='E-mail configuré · envoi au prochain lien' if settings.recipients else 'Choisissez les destinataires dans Connexion pour activer l’envoi.'
-    except (OSError,ValueError):state.mail_status='Configuration e-mail invalide. Vérifiez .env.'
+            state.mail_status='Email configured · the next link will be sent automatically' if settings.recipients else 'Choose recipients under Connection to enable sending.'
+    except (OSError,ValueError):state.mail_status='Invalid email configuration. Check .env.'
     if not args.no_tunnel:
         binary=BASE/'tools'/'cloudflared.exe' if getattr(sys,'frozen',False) else BASE/'third_party'/'cloudflared'/'cloudflared.exe'
         state.public_tunnel=QuickTunnel(state,binary,args.port,log_dir)
     state.ice_servers=json.loads(os.environ.get('NEXUS_ICE_SERVERS','[{"urls":"stun:stun.cloudflare.com:3478"}]'))
+    state.admin_state.ice_servers=state.ice_servers
     state.bind=args.bind;ui=HostUI(state,args.port,start_hidden=args.tray);stop=threading.Event()
     ui.stop_callback=stop.set
     def worker():

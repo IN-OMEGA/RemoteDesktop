@@ -32,10 +32,10 @@ async def main():
                 extra_http_headers={'X-Forwarded-For':'203.0.113.3'},
                 user_agent='Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 Version/26.6 Mobile/15E148 Safari/604.1')
             await page.goto('http://127.0.0.1:8088');await page.locator('#token').fill(state.token);await page.locator('#remotePassword').fill(TEST_PASSWORD)
-            # An unchecked box must never accidentally select desktop High/60 FPS on an iPhone.
+            # An unchecked box must never accidentally select desktop High on an iPhone.
             await page.evaluate("$('compatibility').checked=false")
             await page.locator('#connect').click();await page.wait_for_function('video.videoWidth>0 && video.currentTime>.5',timeout=25000)
-            assert state.codec_profile=='baseline' and state.profile['fps']==30 and state.profile['width']<=1280
+            assert state.codec_profile=='baseline' and state.profile['fps']==60 and state.profile['width']<=1280
             original_session=state.session_id;d=display_info()
             x=(canvas.winfo_rootx()+canvas.winfo_width()/2)/d['width'];y=(canvas.winfo_rooty()+canvas.winfo_height()/2)/d['height']
             async def colors():
@@ -52,7 +52,7 @@ async def main():
             assert any(c[0]>130 and c[1]<100 for c in after) and any(c[1]>130 and c[0]<100 for c in after),after
             assert state.session_id==original_session and state.active
             await page.locator('#disconnect').click();await browser.close()
-        result={'real_windows_pixels_change':True,'decoder_repair_keeps_same_session':True,'iphone_forced_baseline_720p30':True}
+        result={'real_windows_pixels_change':True,'decoder_repair_keeps_same_session':True,'iphone_forced_baseline_720p60':True}
         print(json.dumps(result));Path('test-results/live-motion.json').write_text(json.dumps(result))
     finally:
         running=False;animation.cancel();await asyncio.gather(animation,return_exceptions=True);root.destroy();await runner.cleanup()

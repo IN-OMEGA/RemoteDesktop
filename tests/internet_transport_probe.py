@@ -22,7 +22,7 @@ async def main():
             for fallback in (False,True):
                 page=await browser.new_page(bypass_csp=True,extra_http_headers={'X-Forwarded-For':'203.0.113.5'})
                 await page.goto('http://127.0.0.1:8089');await page.locator('#token').fill(state.token);await page.locator('#remotePassword').fill(TEST_PASSWORD)
-                await page.locator('#profile').select_option('720p30')
+                await page.locator('#profile').select_option('720p60')
                 if fallback:
                     # Preserve real signaling/tracks, but remove remote UDP candidates so ICE cannot connect.
                     async def drop_candidates(route):

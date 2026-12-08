@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <meta name="robots" content="noindex,nofollow">
+ <title>Nexus View · Sign in</title>
+ <link rel="icon" href="/assets/nexus.ico">
+ <link rel="stylesheet" href="/style.css">
+ <script src="/presence.js" defer></script>
+ <script src="/login.js" defer></script>
+</head>
+<body class="login-page">
+ <main class="login-main">
+  <div class="login-card">
+   <div class="login-brand">
+    <div class="brand"><img class="brand-emblem" src="/assets/nexus-emblem.png" alt="">Nexus View</div>
+    <div class="login-display" aria-hidden="true"><span></span></div>
+   </div>
+   <form class="login-panel" id="login" method="post" action="/api/login" aria-labelledby="login-title">
+    <h1 id="login-title">Sign in</h1>
+    <p class="login-description">Sign in to access your remote desktop.</p>
+    <p id="exam-notice" lang="en" role="status" hidden></p>
+    <label for="name">Name</label>
+    <input id="name" name="name" autocomplete="name" maxlength="80" required>
+    <label for="mode">Mode</label>
+    <select id="mode" name="mode"><option value="nothing">Nothing</option><option value="exam">Exam</option></select>
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
+    <button class="primary" type="submit">Open my desktop <span aria-hidden="true">→</span></button>
+    <p id="login-status" role="status" aria-live="polite"></p>
+   </form>
+  </div>
+ </main>
+</body>
+</html>

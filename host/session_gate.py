@@ -17,7 +17,7 @@ class SessionGate:
     def client_id(value):
         if value is None:return secrets.token_hex(16)
         if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,64}',value):
-            raise web.HTTPBadRequest(text='Identifiant de session invalide')
+            raise web.HTTPBadRequest(text='Invalid session ID')
         return value
 
     def authenticated(self,authorization,access=''):
@@ -25,8 +25,9 @@ class SessionGate:
                 and self.state.password_auth.valid(access))
 
     @asynccontextmanager
-    async def admit(self,identity,authorization,access=''):
-        if not self.authenticated(authorization,access):raise web.HTTPUnauthorized(text='Code de connexion incorrect')
+    async def admit(self,identity,authorization='',access='',check=None):
+        if check is None:check=lambda:self.authenticated(authorization,access)
+        if not check():raise web.HTTPUnauthorized(text='Authentication required')
         task=asyncio.current_task()
         self.generation+=1;generation=self.generation
         previous=self.pending;self.pending=task
@@ -34,15 +35,16 @@ class SessionGate:
         acquired=False
         try:
             await self.lock.acquire();acquired=True
-            if generation!=self.generation:raise web.HTTPConflict(text='Connexion remplacée par une nouvelle demande.')
-            if not self.authenticated(authorization,access):raise web.HTTPUnauthorized(text='Le code a changé.')
+            if generation!=self.generation:raise web.HTTPConflict(text='A new request replaced this connection.')
+            if not check():raise web.HTTPUnauthorized(text='Authentication revoked.')
             await self.state.disconnect()
+            if not check():raise web.HTTPUnauthorized(text='Authentication revoked.')
             self.state.session_id=identity
             self.state.connecting=True
             yield
         except asyncio.CancelledError:
             if acquired and self.state.session_id==identity:await self.state.disconnect()
-            raise web.HTTPConflict(text='Connexion remplacée par une nouvelle demande.')
+            raise web.HTTPConflict(text='A new request replaced this connection.')
         except BaseException:
             if acquired and self.state.session_id==identity:await self.state.disconnect()
             raise

@@ -56,7 +56,7 @@ class LoopbackTrack(MediaStreamTrack):
                             if sc.default_speaker().id!=speaker.id:
                                 break
             except Exception as exc:
-                self.state.audio_status='Erreur WASAPI : '+str(exc)
+                self.state.audio_status='WASAPI error: '+str(exc)
                 self.state.error(self.state.audio_status)
                 self.halt.wait(1)
 

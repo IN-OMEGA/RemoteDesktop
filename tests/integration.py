@@ -49,16 +49,16 @@ async def main():
             await page.goto('http://127.0.0.1:8081')
             results['browser_h264_profiles']=await page.evaluate("RTCRtpReceiver.getCapabilities('video').codecs.filter(c=>c.mimeType==='video/H264').map(c=>c.sdpFmtpLine)")
             await page.locator('#token').fill(state.token);await page.locator('#remotePassword').fill(TEST_PASSWORD)
-            await page.locator('#profile').select_option('premium' if args.safari else '720p30')
+            await page.locator('#profile').select_option('premium' if args.safari else '720p60')
             assert await page.locator('#compatibility').is_checked()==args.safari
             await page.locator('#audio').check()
             await page.locator('#connect').click()
-            await page.wait_for_function("document.getElementById('message').textContent.includes('refusée')",timeout=15000)
+            await page.wait_for_function("document.getElementById('message').textContent.includes('Connection refused')",timeout=15000)
             assert not state.active
             results['host_denial_blocks_connection']=True
             consent.connection_requests=True
             await page.locator('#connect').click()
-            await page.wait_for_function("document.getElementById('connectionState').textContent.includes('Connecté')",timeout=25000)
+            await page.wait_for_function("document.getElementById('connectionState').textContent.includes('Connected')",timeout=25000)
             await page.wait_for_function("document.getElementById('video').videoWidth>0",timeout=25000)
             # Reproduce a transient Safari state without dropping the real media transport.
             assert await page.evaluate("()=>{const live=pc;Object.defineProperty(live,'connectionState',{configurable:true,get:()=>'disconnected'});live.onconnectionstatechange();const alive=pc===live&&connected;delete live.connectionState;live.onconnectionstatechange();return alive}")
@@ -81,7 +81,7 @@ async def main():
             assert await page.evaluate('video.muted && video.playsInline && video.srcObject.getAudioTracks().length===0')
             if args.safari:
                 assert results['video']['width']<=1280 and results['video']['height']<=720
-                assert state.codec_profile=='baseline' and state.profile['fps']==30 and state.profile['h264_level']==31
+                assert state.codec_profile=='baseline' and state.profile['fps']==60 and state.profile['h264_level']==32
                 results['iphone_compatibility_encoded_and_decoded']=True
             assert consent.root is None  # No GUI / no approval action involved in this session.
             results['valid_code_connects_without_dialog']=True

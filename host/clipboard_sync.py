@@ -7,7 +7,7 @@ MAX_BYTES=32768
 
 def validate_text(value):
     if not isinstance(value,str) or '\0' in value or len(value.encode('utf-8'))>MAX_BYTES:
-        raise ValueError('Texte du presse-papiers invalide ou supérieur à 32 Ko.')
+        raise ValueError('Clipboard text is invalid or exceeds 32 KB.')
     return value
 
 
@@ -33,7 +33,7 @@ class WindowsClipboard:
         sequence=str(self.user.GetClipboardSequenceNumber())
         result={'sequence':sequence,'text':None}
         if sequence==since or not self.user.IsClipboardFormatAvailable(13):return result
-        if not self.user.OpenClipboard(None):raise OSError('Presse-papiers occupé. Réessayez.')
+        if not self.user.OpenClipboard(None):raise OSError('Clipboard is busy. Try again.')
         try:
             handle=self.user.GetClipboardData(13)
             if not handle:return result
@@ -62,10 +62,10 @@ class WindowsClipboard:
             if not pointer:raise OSError('Allocation du presse-papiers impossible.')
             try:c.memmove(pointer,payload,len(payload))
             finally:self.kernel.GlobalUnlock(handle)
-            if not self.user.OpenClipboard(self.owner):raise OSError('Presse-papiers occupé. Réessayez.')
+            if not self.user.OpenClipboard(self.owner):raise OSError('Clipboard is busy. Try again.')
             try:
                 if not self.user.EmptyClipboard() or not self.user.SetClipboardData(13,handle):
-                    raise OSError('Écriture du presse-papiers impossible.')
+                    raise OSError('Could not write to the clipboard.')
                 handle=None  # Windows owns the allocation after successful transfer.
                 return str(self.user.GetClipboardSequenceNumber())
             finally:self.user.CloseClipboard()

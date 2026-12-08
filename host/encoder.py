@@ -6,6 +6,18 @@ from aiortc.codecs.h264 import H264Encoder
 from aiortc.mediastreams import VIDEO_TIME_BASE, convert_timebase
 
 
+def nvenc_options(quality='performance',profile='baseline',rate_control='cbr'):
+    return {'preset':{'performance':'p1','balanced':'p3','premium':'p4'}[quality],
+            'tune':'ull','rc':rate_control,'rc-lookahead':'0',
+            'spatial-aq':'0' if quality=='performance' else '1','aq-strength':'8',
+            'zerolatency':'1','delay':'0','profile':profile,'forced-idr':'1'}
+
+
+def x264_options(quality, profile):
+    preset = {'performance': 'ultrafast', 'balanced': 'superfast', 'premium': 'veryfast'}[quality]
+    return {'preset': preset, 'tune': 'zerolatency', 'profile': profile}
+
+
 def context(name, width, height, fps, bitrate, quality='performance', profile='baseline', level=None):
     codec = av.CodecContext.create(name, 'w')
     codec.width, codec.height = width, height
@@ -21,12 +33,9 @@ def context(name, width, height, fps, bitrate, quality='performance', profile='b
     if profile=='baseline' and level==31:codec.gop_size=max(1,fps//2)
     codec.max_b_frames = 0
     if name == 'h264_nvenc':
-        codec.options = {'preset': {'performance':'p1','balanced':'p3','premium':'p4'}[quality],
-                         'tune': 'ull', 'rc': 'cbr', 'rc-lookahead':'0',
-                         'spatial-aq':'1' if quality!='performance' else '0','aq-strength':'8',
-                         'zerolatency': '1', 'delay': '0', 'profile': profile,'forced-idr':'1'}
+        codec.options = nvenc_options(quality,profile)
     else:
-        codec.options = {'preset': 'ultrafast', 'tune': 'zerolatency', 'profile': profile}
+        codec.options = x264_options(quality, profile)
     if level is not None:codec.options={**codec.options,'level':str(level)}
     codec.open()
     return codec
@@ -44,7 +53,7 @@ def probe_nvenc():
         count = sum(len(decoder.decode(p)) for p in packets)
         count += len(decoder.decode(None))
         if not count:
-            raise RuntimeError('Aucune image décodée')
+            raise RuntimeError('No decoded frame')
         return {'available': True, 'decoded_frames': count, 'error': None}
     except Exception as exc:
         return {'available': False, 'decoded_frames': 0, 'error': str(exc)}

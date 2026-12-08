@@ -39,7 +39,7 @@ class CodeStore:
     @staticmethod
     def validate(code):
         if not isinstance(code,str) or not re.fullmatch(r'[A-Za-z0-9_-]{24}',code):
-            raise ValueError('Code de connexion enregistré invalide.')
+            raise ValueError('Invalid saved connection code.')
         return code
 
     def load_or_create(self,initial_code=None):

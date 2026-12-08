@@ -15,7 +15,7 @@ class PasswordAuth:
             data=json.loads(crypt(Path(path).read_bytes(),unprotect=True))
             self.verifier=(bytes.fromhex(data['salt']),bytes.fromhex(data['hash']))
             if len(self.verifier[0])!=16 or len(self.verifier[1])!=32:
-                raise ValueError('Configuration du mot de passe invalide')
+                raise ValueError('Invalid password configuration')
 
     @staticmethod
     def derive(password,salt):
@@ -24,7 +24,7 @@ class PasswordAuth:
     @classmethod
     def configure(cls,path,password):
         if not isinstance(password,str) or not password or len(password)>256:
-            raise ValueError('Un mot de passe est obligatoire (256 caractÃ¨res maximum).')
+            raise ValueError('A password is required (up to 256 characters).')
         salt=secrets.token_bytes(16)
         payload=json.dumps({'salt':salt.hex(),'hash':cls.derive(password,salt).hex()}).encode()
         path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)

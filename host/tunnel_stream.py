@@ -6,6 +6,7 @@ import logging
 import re
 import av
 from concurrent.futures import ThreadPoolExecutor
+from host.encoder import nvenc_options, x264_options
 
 
 class Sink:
@@ -23,8 +24,11 @@ class TunnelMux:
     def __init__(self,state,frame,audio):
         self.state=state;self.sink=Sink();self.origin=frame.pts
         state.metrics['target_bitrate']=state.profile['bitrate']
+        profile=state.profile.get('codec_profile','baseline')
+        # Compatibility player favors stable batches; gaming bypasses MP4 entirely.
+        fragment_us=100000
         self.container=av.open(self.sink,'w',format='mp4',options={
-            'movflags':'empty_moov+default_base_moof','frag_duration':'100000','flush_packets':'1'})
+            'movflags':'empty_moov+default_base_moof','frag_duration':str(fragment_us),'flush_packets':'1'})
         fps=state.profile['fps']
         self.video=self.container.add_stream(state.encoder,rate=fps)
         self.video.width=frame.width;self.video.height=frame.height
@@ -33,13 +37,17 @@ class TunnelMux:
         codec.time_base=Fraction(1,90000);codec.framerate=Fraction(fps);codec.bit_rate=state.profile['bitrate']
         codec.gop_size=fps;codec.max_b_frames=0
         codec.colorspace=codec.color_primaries=codec.color_trc=1;codec.color_range=1
-        level=31 if frame.height<=720 and frame.width<=1280 and fps<=30 else 42 if fps>30 else 41
-        profile=state.profile.get('codec_profile','baseline')
+        # The desktop stream may use 20 Mb/s even with a small capture.
+        # Keep the lower levels for the bandwidth-limited compatibility profile.
+        if profile=='baseline' and frame.height<=720 and frame.width<=1280:
+            level=32 if fps>30 else 31
+        else:
+            level=42 if fps>30 else 41
         if profile=='baseline':codec.gop_size=max(1,fps//2)
-        codec.options=({'preset':'p4','tune':'ull','rc':'vbr','rc-lookahead':'0','spatial-aq':'1','aq-strength':'8',
-                        'zerolatency':'1','delay':'0','profile':profile,'level':str(level),'forced-idr':'1'}
+        quality=state.profile.get('quality','performance')
+        codec.options=({**nvenc_options(quality,profile,'vbr'),'level':str(level)}
                        if state.encoder=='h264_nvenc' else
-                       {'preset':'ultrafast','tune':'zerolatency','profile':profile,'level':str(level/10)})
+                       {**x264_options(quality,profile),'level':str(level/10)})
         self.audio=None;self.resampler=None
         if audio:
             self.audio=self.container.add_stream('aac',rate=48000)
@@ -91,10 +99,6 @@ async def run_stream(state,ws,wants_audio):
             raise
     try:
         first=await asyncio.wait_for(video.recv(),12)
-        first_audio=None
-        if audio:
-            try:first_audio=await audio.recv()
-            except MediaStreamError:audio.stop();state.audio=None;audio=None
         def initialize():
             nonlocal mux
             try:mux=TunnelMux(state,first,audio is not None)
@@ -107,10 +111,10 @@ async def run_stream(state,ws,wants_audio):
         await state.session_connected()
         await ws.send_json({'type':'ready','session_id':state.session_id,'mime':mux.mime,
                             'audio':audio is not None,'width':first.width,'height':first.height,
-                            'fps':state.profile['fps'],'transport':'HTTPS WebSocket'})
+                            'fps':state.profile['fps'],'fps_ceiling':state.profile.get('fps_ceiling',state.profile['fps']),
+                            'transport':'HTTPS WebSocket'})
         await ws.send_bytes(mux.sink.drain())
         await ws.send_bytes(await work(mux.encode,first,'video'))
-        if first_audio:await ws.send_bytes(await work(mux.encode,first_audio,'audio'))
         pending={asyncio.create_task(video.recv()):'video'}
         if audio:pending[asyncio.create_task(audio.recv())]='audio'
         try:
@@ -118,7 +122,15 @@ async def run_stream(state,ws,wants_audio):
                 done,_=await asyncio.wait(pending,return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     kind=pending.pop(task)
-                    frame=task.result()
+                    try:
+                        frame=task.result()
+                    except MediaStreamError:
+                        if kind!='audio':
+                            raise
+                        audio.stop()
+                        state.audio=None
+                        audio=None
+                        continue
                     # One encoding worker preserves AV ordering while input stays responsive.
                     data=await work(mux.encode,frame,kind)
                     if data:await asyncio.wait_for(ws.send_bytes(data),10)
@@ -132,7 +144,7 @@ async def run_stream(state,ws,wants_audio):
         logging.exception('Tunnel encoder failed')
         state.error('Tunnel : '+str(exc))
         if not ws.closed:
-            await ws.send_json({'type':'error','message':'Flux interrompu : '+str(exc)})
+            await ws.send_json({'type':'error','retryable':True,'message':'Stream interrupted: '+str(exc)})
             await ws.close(code=1011,message=b'Stream failed')
     finally:
         try:

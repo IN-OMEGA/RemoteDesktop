@@ -1,10 +1,10 @@
 'use strict';
 (()=>{
  const panel=document.createElement('section');panel.className='neon-keyboard';panel.hidden=true;
- panel.setAttribute('aria-label','Clavier distant Nexus');
- panel.innerHTML='<div class="keys-header"><span>NEXUS <b>KEYS</b></span><div><button type="button" data-action="layout" title="Changer de disposition">FR</button><button type="button" data-action="symbols" title="Symboles et accents">é#</button><button type="button" data-action="native" title="Clavier du téléphone">⌨</button><button type="button" data-action="close" title="Masquer le clavier" aria-label="Masquer le clavier">×</button></div></div><div class="keys-grid"></div>';
+ panel.setAttribute('aria-label','Nexus remote keyboard');
+ panel.innerHTML='<div class="keys-header"><span>NEXUS <b>KEYS</b></span><div><button type="button" data-action="layout" title="Change keyboard layout">EN</button><button type="button" data-action="symbols" title="Symbols and accents">é#</button><button type="button" data-action="native" title="Phone keyboard">⌨</button><button type="button" data-action="close" title="Hide keyboard" aria-label="Hide keyboard">×</button></div></div><div class="keys-grid"></div>';
  viewer.append(panel);
- let shifted=false,layout='FR',symbols=false;
+ let shifted=false,layout='EN',symbols=false;
  const held=new Map(),modifiers=new Set();
  const grid=panel.querySelector('.keys-grid');
  function available(){return inputAvailable()&&activateControls({keyboard:true});}
@@ -32,7 +32,7 @@
  }
  function key(row,label,{code,value,modifier,action,wide=false}={}){
   const button=document.createElement('button');button.type='button';button.className='neon-key'+(wide?' key-wide':'');button.textContent=label;
-  button.setAttribute('aria-label',label==='⌫'?'Retour arrière':label==='↵'?'Entrée':label);
+  button.setAttribute('aria-label',label==='⌫'?'Backspace':label==='↵'?'Enter':label);
   if(modifier){button.dataset.modifier=modifier;button.setAttribute('aria-pressed',String(modifiers.has(modifier)));}
   button.onpointerdown=e=>{
    e.preventDefault();e.stopPropagation();if(!available())return;focus();button.setPointerCapture?.(e.pointerId);

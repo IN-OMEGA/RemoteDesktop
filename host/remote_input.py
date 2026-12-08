@@ -42,6 +42,8 @@ class RemoteInput:
     def __init__(self,state):
         self.state=state
         self.keys=set()
+        self.other=None
+        self.physical_keys={}
         self.logical_keys=set()
         self.buttons=set()
         self.last=time.monotonic()
@@ -50,8 +52,11 @@ class RemoteInput:
         self.pad=None
 
     def send(self,item):
+        c.set_last_error(0)
         if user.SendInput(1,c.byref(item),c.sizeof(INPUT))!=1:
-            self.state.error('SendInput refusé : fenêtre élevée ou bureau sécurisé.')
+            error=c.get_last_error()
+            detail=f' (Windows error {error})' if error else ''
+            self.state.error(f'SendInput failed{detail}. Check host elevation and whether the Windows desktop is unlocked.')
 
     def key(self,code,down,repeat=False,logical=False):
         scan=SCANS.get(code)
@@ -60,14 +65,22 @@ class RemoteInput:
         if logical and code.startswith('Key') and len(code)==4 and 'A'<=code[-1]<='Z':virtual=ord(code[-1]);scan=None
         elif logical and code.startswith('Digit') and len(code)==6 and '0'<=code[-1]<='9':virtual=ord(code[-1]);scan=None
         if scan is None and virtual is None:return
-        if down and code in self.keys and not repeat:return
-        if not down and code not in self.keys:return
-        if scan is None:self.send(INPUT(type=1,ki=KEYBDINPUT(virtual,0,0 if down else 2,0,0)))
-        else:self.send(INPUT(type=1,ki=KEYBDINPUT(0,scan&255,8|(1 if scan>255 else 0)|(0 if down else 2),0,0)))
+        held=code in self.keys
+        if down and held and not repeat:return
+        if not down and not held:return
+        other_held=self.other is not None and code in self.other.keys
         if down:
+            if code not in self.physical_keys:self.physical_keys[code]=(scan,virtual)
             self.keys.add(code)
             if logical:self.logical_keys.add(code)
-        else:self.keys.discard(code);self.logical_keys.discard(code)
+            if other_held and not repeat:return
+            scan,virtual=self.physical_keys[code]
+        else:
+            self.keys.discard(code);self.logical_keys.discard(code)
+            if other_held:return
+            scan,virtual=self.physical_keys.pop(code,(scan,virtual))
+        if scan is None:self.send(INPUT(type=1,ki=KEYBDINPUT(virtual,0,0 if down else 2,0,0)))
+        else:self.send(INPUT(type=1,ki=KEYBDINPUT(0,scan&255,8|(1 if scan>255 else 0)|(0 if down else 2),0,0)))
 
     def text(self,value):
         if not isinstance(value,str) or len(value)>2048:return
@@ -87,10 +100,11 @@ class RemoteInput:
         if button not in (0,1,2):return
         if down and button in self.buttons:return
         if not down and button not in self.buttons:return
-        flags={0:(2,4),1:(32,64),2:(8,16)}[button][0 if down else 1]
-        self.send(INPUT(type=0,mi=MOUSEINPUT(0,0,0,flags,0,0)))
         if down:self.buttons.add(button)
         else:self.buttons.discard(button)
+        if self.other is not None and button in self.other.buttons:return
+        flags={0:(2,4),1:(32,64),2:(8,16)}[button][0 if down else 1]
+        self.send(INPUT(type=0,mi=MOUSEINPUT(0,0,0,flags,0,0)))
 
     def event(self,event):
         if not self.state.control_allowed:return
@@ -105,6 +119,10 @@ class RemoteInput:
         elif kind=='text':self.text(event.get('text'))
         elif kind=='keepalive':pass  # Only sent while the browser still owns and focuses its input surface.
         elif kind=='button':self.button(int(event.get('button',0)),bool(event.get('down')))
+        elif kind=='relative-move':
+            dx=max(-2048,min(2048,round(float(event.get('dx',0)))))
+            dy=max(-2048,min(2048,round(float(event.get('dy',0)))))
+            if dx or dy:self.send(INPUT(type=0,mi=MOUSEINPUT(dx,dy,0,0x2001,0,0)))
         elif kind=='move':
             x=max(0,min(1,float(event['x'])));y=max(0,min(1,float(event['y'])))
             self.send(INPUT(type=0,mi=MOUSEINPUT(round(x*65535),round(y*65535),0,0x8001,0,0)))
@@ -118,13 +136,13 @@ class RemoteInput:
     def gamepad(self,event):
         # Optional real XInput virtual controller: only when the ViGEm driver is already installed.
         if self.pad is None:
-            if self.state.gamepad_status.startswith('Indisponible'):return
+            if self.state.gamepad_status.startswith('Unavailable'):return
             try:
                 import vgamepad as vg
                 self.pad=vg.VX360Gamepad()
-                self.state.gamepad_status='XInput / ViGEm actif'
+                self.state.gamepad_status='XInput / ViGEm active'
             except Exception as exc:
-                self.state.gamepad_status='Indisponible : pilote ViGEmBus requis ('+str(exc)+')'
+                self.state.gamepad_status='Unavailable: ViGEmBus driver required ('+str(exc)+')'
                 return
         import vgamepad as vg
         axes=[max(-1,min(1,float(x))) for x in event.get('axes',[])[:4]]

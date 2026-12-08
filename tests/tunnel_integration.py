@@ -51,7 +51,7 @@ async def main():
                 # This isolated server uses a fake launcher; emulate a person without changing Windows.
                 await page.evaluate("Object.defineProperty(navigator,'webdriver',{get:()=>false})")
                 await page.locator('#token').fill(state.token);await page.locator('#remotePassword').fill(TEST_PASSWORD)
-                await page.locator('#profile').select_option('720p30' if mobile else 'premium')
+                await page.locator('#profile').select_option('720p60' if mobile else 'premium')
                 await page.locator('#audio').check()
                 await page.locator('#connect').click()
                 try:await page.wait_for_function('video.videoWidth>0 && video.currentTime>.5',timeout=30000)
@@ -126,7 +126,7 @@ async def main():
             software=await browser.new_page(bypass_csp=True,extra_http_headers={'X-Forwarded-For':'203.0.113.4'})
             await software.goto('http://127.0.0.1:8082')
             await software.locator('#token').fill(state.token);await software.locator('#remotePassword').fill(TEST_PASSWORD)
-            await software.locator('#profile').select_option('720p30')
+            await software.locator('#profile').select_option('720p60')
             await software.locator('#audio').uncheck()
             await software.locator('#connect').click()
             await software.wait_for_function('video.currentTime>1 && video.videoWidth>0',timeout=25000)

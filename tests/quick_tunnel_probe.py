@@ -5,6 +5,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import uuid
+from unittest.mock import AsyncMock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from host.public_tunnel import QuickTunnel
 
@@ -25,8 +26,16 @@ async def main():
     with tempfile.TemporaryDirectory(prefix='nexus-tunnel-') as directory:
         tunnel=QuickTunnel(state,sys.executable,8080,directory,process_factory=factory)
         try:
-            await tunnel.start();await wait_for(lambda:bool(state.public_url));first=state.public_url
-            await tunnel.restart();await wait_for(lambda:bool(state.public_url) and state.public_url!=first)
+            ready=asyncio.Event()
+            async def wait_until_ready(url):
+                await ready.wait()
+            with patch.object(QuickTunnel,'wait_until_ready',side_effect=wait_until_ready):
+                await tunnel.start()
+                await wait_for(lambda:'Checking the Cloudflare link' in state.public_status)
+                assert not state.public_url and not Path(directory,'public-url.txt').exists()
+                ready.set()
+                await wait_for(lambda:bool(state.public_url));first=state.public_url
+                await tunnel.restart();await wait_for(lambda:bool(state.public_url) and state.public_url!=first)
             assert children[0].returncode is not None
             second=state.public_url
             assert Path(directory,'public-url.txt').read_text().strip()==second
@@ -36,7 +45,8 @@ async def main():
             assert all(p.returncode is not None for p in children)
             # Starting the application again produces another fresh URL.
             next_tunnel=QuickTunnel(state,sys.executable,8080,directory,process_factory=factory)
-            await next_tunnel.start();await wait_for(lambda:bool(state.public_url))
+            with patch.object(QuickTunnel,'wait_until_ready',new_callable=AsyncMock):
+                await next_tunnel.start();await wait_for(lambda:bool(state.public_url))
             assert state.public_url not in (first,second)
             await next_tunnel.close();assert all(p.returncode is not None for p in children)
         finally:await tunnel.close()

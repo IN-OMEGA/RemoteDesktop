@@ -5,6 +5,7 @@ import sys
 import tempfile
 import json
 import smtplib
+import ssl
 from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
@@ -17,6 +18,7 @@ async def main():
         env.write_text('mailto_email=test-sender@gmail.com\nmailto_key="abcd efgh ijkl mnop"\n')
         settings=MailSettings.load([env],cache)
         assert settings.recipients==[]
+        assert settings.port==587
         assert b'abcdefghijklmnop' not in cache.read_bytes() and b'test-sender@gmail.com' not in cache.read_bytes()
         assert MailSettings.load([],cache).password==settings.password
         # Legacy sender-as-recipient settings are never interpreted as an explicit new list.
@@ -36,22 +38,40 @@ async def main():
         assert mailer.settings.recipients==settings.recipients
         messages=[]
         class SMTP:
-            def __init__(self,*args,**kwargs):assert kwargs['context'].check_hostname
+            def __init__(self,host,port,**kwargs):
+                assert host=='smtp.gmail.com' and port==587
+                self.secure=False
             def __enter__(self):return self
             def __exit__(self,*args):pass
-            def login(self,user,key):assert user==settings.username and key==settings.password
+            def ehlo(self):pass
+            def starttls(self,context):
+                assert context.check_hostname and context.verify_mode==ssl.CERT_REQUIRED
+                self.secure=True
+            def login(self,user,key):assert self.secure and user==settings.username and key==settings.password
             def send_message(self,msg):messages.append(msg)
         url='https://test-live-link.trycloudflare.com';code='a'*24
-        with patch('host.link_mailer.smtplib.SMTP_SSL',SMTP):settings.send(url,code)
+        with patch('host.link_mailer.smtplib.SMTP',SMTP):settings.send(url,code)
         assert len(messages)==2
         assert [str(msg['To']) for msg in messages]==settings.recipients
         assert 'two@example.com' not in messages[0].as_string()
         msg=messages[0]
-        content=msg.get_content();assert url in content and code in content and settings.password not in content
+        assert msg.get_content_type()=='multipart/alternative'
+        content=msg.get_body(preferencelist=('plain',)).get_content()
+        html=msg.get_body(preferencelist=('html',)).get_content()
+        assert url in content and code in content and settings.password not in content
+        assert f'href="{url}"' in html and 'Open Nexus View' in html and code in html
+        assert settings.password not in html
+        browser_login=settings.message(url,None,settings.recipients[0]).get_body(preferencelist=('html',)).get_content()
+        assert f'href="{url}"' in browser_login and 'Devices' in browser_login
+        assert 'Nexus connection code' not in browser_login
         class PartialSMTP(SMTP):
             def send_message(self,msg):
                 if str(msg['To'])=='two@example.com':raise smtplib.SMTPRecipientsRefused({'two@example.com':(550,b'refused')})
-        with patch('host.link_mailer.smtplib.SMTP_SSL',PartialSMTP):assert settings.send(url,code)=={'sent':1,'failed':1}
+        with patch('host.link_mailer.smtplib.SMTP',PartialSMTP):assert settings.send(url,code)=={'sent':1,'failed':1}
+        settings.port=465
+        with patch('host.link_mailer.smtplib.SMTP_SSL',side_effect=ssl.SSLCertVerificationError), \
+             patch('host.link_mailer.smtplib.SMTP',SMTP):
+            assert settings.send(url,code)=={'sent':2,'failed':0}
         sent=[]
         def send(url,code):sent.append((url,code));return {'sent':2,'failed':0}
         settings.send=send
@@ -59,7 +79,10 @@ async def main():
             status=200
             def __enter__(self):return self
             def __exit__(self,*args):pass
-        with patch('host.link_mailer.urllib.request.urlopen',lambda *a,**k:Response()):
+        def ready(request,timeout):
+            assert request.get_method()=='HEAD'
+            return Response()
+        with patch('host.link_mailer.urllib.request.urlopen',ready):
             mailer.schedule(url);mailer.schedule(url)
             await asyncio.gather(*list(mailer.tasks));assert sent==[(url,code)]
             stale='https://old-link.trycloudflare.com';mailer.schedule(stale)

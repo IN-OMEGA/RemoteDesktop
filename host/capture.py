@@ -8,13 +8,26 @@ from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
 import av
 import numpy as np
+from PIL import Image, ImageGrab
 from aiortc import MediaStreamTrack
 from aiortc.mediastreams import MediaStreamError
 
 
+class DesktopDuplicationUnsupported(RuntimeError):
+    pass
+
+
+class DesktopCapturePaused(RuntimeError):
+    pass
+
+
 class NativeCapture:
     def __init__(self, path, width=1920, height=1080, use_nv12=True):
-        self.dll = ct.CDLL(str(path))
+        try:
+            self.dll = ct.CDLL(str(path))
+        except OSError as exc:
+            raise OSError(f'Could not load the capture DLL at {path}. '
+                          f'Check the _internal folder and DirectX components. {exc}') from exc
         self.dll.rc_create.restype = ct.c_void_p
         self.dll.rc_destroy.argtypes = [ct.c_void_p]
         self.dll.rc_error.argtypes = [ct.c_void_p]
@@ -52,7 +65,13 @@ class NativeCapture:
             self.buffer = np.empty(w.value*h.value*4, dtype=np.uint8)
             return self._read(copy)
         if status < 0:
-            raise RuntimeError(self.dll.rc_error(self.handle).decode())
+            error = self.dll.rc_error(self.handle).decode()
+            if error.endswith(('HRESULT=2147942405', 'HRESULT=2289696806')):
+                # E_ACCESSDENIED and DXGI_ERROR_ACCESS_LOST during a desktop switch.
+                raise DesktopCapturePaused(error)
+            if error == 'DuplicateOutput HRESULT=2289696772':
+                raise DesktopDuplicationUnsupported(error)
+            raise RuntimeError(error)
         if status == 0:
             return None, 0
         self.pixel_format='nv12' if self.dll.rc_format(self.handle) else 'bgra'
@@ -67,24 +86,66 @@ class NativeCapture:
                 self.handle = None
 
 
+def capture_gdi(buffer, width, height):
+    try:
+        image = ImageGrab.grab()
+    except OSError as exc:
+        if str(exc) == 'screen grab failed':
+            raise DesktopCapturePaused(str(exc)) from exc
+        raise
+    source_size = image.size
+    scale = min(1, width / image.width, height / image.height)
+    size = (max(2, int(image.width * scale) // 2 * 2),
+            max(2, int(image.height * scale) // 2 * 2))
+    if image.size != size:
+        image = image.resize(size, Image.Resampling.BILINEAR)
+    frame = buffer[:size[0] * size[1] * 4].reshape(size[1], size[0], 4)
+    frame[:] = np.frombuffer(image.tobytes('raw', 'BGRX'), dtype=np.uint8).reshape(frame.shape)
+    return frame.shape, 1, source_size, 'bgra'
+
+
 def capture_worker(path,width,height,connection,name,use_nv12):
     """Isolate Optimus DXGI from FFmpeg's CUDA context in the encoder process."""
     memory=shared_memory.SharedMemory(name=name)
     capture=None
+    use_gdi=False
+    retry_at=0
     try:
-        capture=NativeCapture(path,width,height,use_nv12)
-        capture.buffer=np.ndarray((width*height*4,),dtype=np.uint8,buffer=memory.buf)
         while True:
             command=connection.recv()
             if command=='stop':break
+            if capture is None and not use_gdi:
+                try:
+                    capture=NativeCapture(path,width,height,use_nv12)
+                except Exception as exc:
+                    connection.send(exc if isinstance(exc,OSError) else RuntimeError(str(exc)))
+                    return
             try:
                 slot=int(command[1])
-                capture.buffer=np.ndarray((width*height*4,),dtype=np.uint8,buffer=memory.buf,offset=slot*width*height*4)
+                delay=retry_at-time.monotonic()
+                if delay>0:time.sleep(delay)
+                buffer=np.ndarray((width*height*4,),dtype=np.uint8,buffer=memory.buf,offset=slot*width*height*4)
                 start=time.perf_counter()
-                image,accumulated=capture.read(copy=False)
+                if not use_gdi:
+                    capture.buffer=buffer
+                    try:
+                        image,accumulated=capture.read(copy=False)
+                        shape=None if image is None else image.shape
+                        size=(capture.dll.rc_source_width(capture.handle),capture.dll.rc_source_height(capture.handle))
+                        pixel_format=capture.pixel_format
+                    except DesktopDuplicationUnsupported:
+                        capture.close()
+                        capture=None
+                        use_gdi=True
+                        ct.windll.user32.SetProcessDPIAware()
+                if use_gdi:
+                    shape,accumulated,size,pixel_format=capture_gdi(buffer,width,height)
                 native_ms=(time.perf_counter()-start)*1000
-                size=(capture.dll.rc_source_width(capture.handle),capture.dll.rc_source_height(capture.handle))
-                connection.send((None if image is None else image.shape,accumulated,None,size,capture.pixel_format,slot,native_ms))
+                connection.send((shape,accumulated,None,size,pixel_format,slot,native_ms))
+            except DesktopCapturePaused:
+                # The encoder can repeat the last available image while Windows owns the screen.
+                retry_at=time.monotonic()+.25
+                connection.send((None,0,None,(0,0),'',slot,0))
             except Exception as exc:connection.send((None,0,str(exc),(0,0),'bgra',0,0))
     except (EOFError,BrokenPipeError):pass
     finally:
@@ -111,10 +172,14 @@ class IsolatedCapture:
         with self.lock:
             if self.closed:return None,0
             self.connection.send(('frame',self.next_slot))
-            if not self.connection.poll(5):raise RuntimeError('Le processus DXGI ne répond pas.')
-            shape,accumulated,error,self.source_size,self.pixel_format,slot,self.last_capture_ms=self.connection.recv()
+            if not self.connection.poll(5):raise RuntimeError('The DXGI process is not responding.')
+            response=self.connection.recv()
+            if isinstance(response,Exception):
+                raise response
+            shape,accumulated,error,source_size,pixel_format,slot,self.last_capture_ms=response
             if error:raise RuntimeError(error)
             if shape is None:return None,0
+            self.source_size,self.pixel_format=source_size,pixel_format
             self.next_slot=1-slot
             # Two slots allow acquisition of N+1 while NVENC reads N, without tearing/copying.
             return np.ndarray(shape,dtype=np.uint8,buffer=self.memory.buf,offset=slot*self.slot_bytes),accumulated
@@ -182,7 +247,6 @@ class DesktopTrack(MediaStreamTrack):
                 width,height = self.state.profile['width'],self.state.profile['height']
                 # Scaling/rotation already happened on GPU; this only converts BGRA to encoder YUV.
                 scale = min(width/frame.width,height/frame.height)
-                out_w,out_h = max(2,int(frame.width*scale)//2*2),max(2,int(frame.height*scale)//2*2)
                 # Never upscale beyond the native desktop; profile sizes are upper bounds.
                 scale=min(1,scale)
                 out_w,out_h=max(2,int(frame.width*scale)//2*2),max(2,int(frame.height*scale)//2*2)
@@ -197,6 +261,10 @@ class DesktopTrack(MediaStreamTrack):
                 # Bound buffering to exactly one future image; never queue stale desktop frames.
                 if self.pending is None:self.pending=asyncio.get_running_loop().run_in_executor(self.executor,self.native.read)
                 return frame
+            except (OSError,EOFError) as exc:
+                self.state.error('Capture : '+str(exc))
+                self.stop()
+                raise MediaStreamError from exc
             except Exception as exc:
                 self.state.error('Capture : '+str(exc))
                 self.previous = None

@@ -3,6 +3,12 @@ const viewer=screen.closest('.viewer'),remoteKeyboard=$('remoteKeyboard');
 let keyboardLocked=false,lockPending=false,controlGeneration=0,helpTimer,escapeTimer,escapeDown=false,escapePresses=[];
 let mouseHeld=new Set(),touches=new Map(),gesture=null,dragTimer,exitTouchTimer,latchedKeys=new Set();
 let cursor={x:.5,y:.5},lastMouseMove=0;
+let relativeDX=0,relativeDY=0,relativeTimer=null;
+function flushRelative(){
+ clearTimeout(relativeTimer);relativeTimer=null;
+ if(relativeDX||relativeDY)send({type:'relative-move',dx:relativeDX,dy:relativeDY});
+ relativeDX=relativeDY=0;
+}
 let helpSeen=false;
 try{helpSeen=localStorage.getItem('nexus-input-help-v1')==='seen';}catch{}
 const touchCursor=document.createElement('div');touchCursor.className='touch-cursor';touchCursor.hidden=true;screen.append(touchCursor);
@@ -16,7 +22,7 @@ function inputAvailable(){return connected&&transportConnected()&&hostState.cont
 function showInputHelp(force=false,extra=''){
  if(helpSeen&&!force)return;
  helpSeen=true;try{localStorage.setItem('nexus-input-help-v1','seen');}catch{}
- $('inputHelp').textContent=extra||(appleMobile?'Glissez pour déplacer la souris virtuelle, touchez pour cliquer, deux doigts pour défiler. Clavier dans la barre droite.':'Clavier distant : maintenez Échap 2 secondes ou appuyez 3 fois pour libérer les commandes.');
+ $('inputHelp').textContent=extra||(appleMobile?'Drag to move the pointer, tap to click, and scroll with two fingers. The keyboard is in the right toolbar.':'Remote keyboard: hold Esc for 2 seconds or press it 3 times to release controls.');
  $('inputHelp').hidden=false;clearTimeout(helpTimer);helpTimer=setTimeout(()=>$('inputHelp').hidden=true,6500);
 }
 function unlockKeyboard(){controlGeneration++;keyboardLocked=false;lockPending=false;try{navigator.keyboard?.unlock();}catch{}}
@@ -24,7 +30,7 @@ async function captureKeyboard(){
  if(appleMobile||keyboardLocked||lockPending||!$('control').checked)return;
  if(!window.isSecureContext||!navigator.keyboard?.lock){
   $('inputToolbar').dataset.keyboard='limited';
-  showInputHelp(false,'Capture clavier limitée dans ce navigateur. Pour Ctrl+W et les raccourcis du navigateur, utilisez Chrome/Edge en HTTPS et autorisez la capture en plein écran.');return;
+  showInputHelp(false,'This browser limits keyboard capture. To send Ctrl+W and other browser shortcuts, use Chrome or Edge over HTTPS and allow keyboard capture in full screen.');return;
  }
  const generation=controlGeneration;lockPending=true;
  try{
@@ -36,7 +42,7 @@ async function captureKeyboard(){
   screen.focus({preventScroll:true});showInputHelp();
  }catch{
   $('inputToolbar').dataset.keyboard='limited';
-  showInputHelp(false,'Capture clavier non autorisée. Autorisez-la dans Chrome/Edge pour transmettre Ctrl+W. Les boutons de la barre restent disponibles.');
+  showInputHelp(false,'Keyboard capture was denied. Allow it in Chrome or Edge to send Ctrl+W. The toolbar buttons still work.');
  }finally{if(generation===controlGeneration)lockPending=false;}
 }
 function activateControls({keyboard=false}={}){
@@ -51,6 +57,8 @@ function clearGestures(){
  mouseHeld.clear();touchCursor.hidden=true;
 }
 function releaseLocalInput(){
+ clearTimeout(relativeTimer);relativeTimer=null;relativeDX=relativeDY=0;
+ if(document.pointerLockElement===screen)document.exitPointerLock();
  window.neonKeyboard?.releaseHeld();
  release();clearGestures();clearTimeout(escapeTimer);escapeDown=false;escapePresses=[];
  latchedKeys.clear();$('ctrlLatch').setAttribute('aria-pressed','false');$('altLatch').setAttribute('aria-pressed','false');
@@ -60,7 +68,7 @@ function stopControls(help=false){
  viewer.classList.remove('expanded');document.body.classList.remove('viewer-expanded');
  if(document.fullscreenElement===viewer)document.exitFullscreen().catch(()=>{});
  if(document.activeElement===screen)screen.blur();
- if(help)showInputHelp(true,'Commandes libérées. Cliquez dans le bureau pour reprendre. Maintenez Échap 2 s ou appuyez 3 fois pour sortir.');
+ if(help)showInputHelp(true,'Controls released. Click the desktop to resume. Hold Esc for 2 seconds or press it 3 times to exit.');
 }
 function tapKey(code,logical=false){send({type:'key',code,down:true,logical});send({type:'key',code,down:false,logical});}
 function clickButton(button=0){send({type:'button',button,down:true});send({type:'button',button,down:false});}
@@ -119,7 +127,8 @@ screen.onpointerdown=e=>{
  e.preventDefault();
  screen.setPointerCapture?.(e.pointerId);
  if(e.pointerType!=='touch'){
-  if(!movePointer(e))return;
+  if(document.pointerLockElement===screen)flushRelative();
+  else if(!movePointer(e))return;
   mouseHeld.add(e.button);send({type:'button',button:e.button,down:true});return;
  }
  touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
@@ -139,6 +148,11 @@ screen.onpointerdown=e=>{
 screen.onpointermove=e=>{
  if(!controls())return;
  if(e.pointerType!=='touch'){
+  if(document.pointerLockElement===screen){
+   relativeDX+=e.movementX;relativeDY+=e.movementY;
+   if(relativeTimer===null)relativeTimer=setTimeout(flushRelative,4);
+   return;
+  }
   if(performance.now()-lastMouseMove<8)return;lastMouseMove=performance.now();movePointer(e);return;
  }
  if(!touches.has(e.pointerId)||!gesture)return;

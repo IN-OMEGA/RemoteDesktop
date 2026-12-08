@@ -3,7 +3,9 @@ import asyncio
 from dataclasses import dataclass,asdict,field,replace
 from email.message import EmailMessage
 from email.utils import formatdate,make_msgid
+from html import escape
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,19 +16,20 @@ import tempfile
 import urllib.request
 from host.code_store import crypt
 
+GMAIL_HOST='smtp.gmail.com'
 
 def address(value):
     value=value.strip()
-    if not re.fullmatch(r'[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+',value):raise ValueError('Adresse e-mail invalide')
+    if not re.fullmatch(r'[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+',value):raise ValueError('Invalid email address')
     return value
 
 
 def addresses(value):
     if isinstance(value,str):value=re.split(r'[,;\n\r]+',value)
-    if not isinstance(value,(list,tuple)):raise ValueError('Liste d’adresses invalide')
+    if not isinstance(value,(list,tuple)):raise ValueError('Invalid address list')
     result=[];seen=set()
     for item in value:
-        if not isinstance(item,str):raise ValueError('Adresse e-mail invalide')
+        if not isinstance(item,str):raise ValueError('Invalid email address')
         if not item.strip():continue
         item=address(item)
         if item.casefold() not in seen:result.append(item);seen.add(item.casefold())
@@ -38,8 +41,9 @@ class MailSettings:
     username:str
     password:str
     recipients:list[str]=field(default_factory=list)
-    host:str='smtp.gmail.com'
-    port:int=465
+    host:str=GMAIL_HOST
+    port:int=587
+    configured_locally:bool=False
 
     @classmethod
     def load(cls,paths,cache):
@@ -53,6 +57,7 @@ class MailSettings:
                 values['recipients']=addresses(values.get('recipients',[]))
                 saved=cls(**values)
             except (OSError,ValueError,TypeError):pass
+        if saved and saved.configured_locally:return saved
         for path in paths:
             if not path.is_file():continue
             values={}
@@ -67,8 +72,10 @@ class MailSettings:
             if not username or not password:continue
             username=address(username)
             recipients=list(saved.recipients) if saved and saved.username==username else []
+            host=values.get('smtp_host',GMAIL_HOST)
+            default_port=587 if host.casefold()==GMAIL_HOST else 465
             settings=cls(username,password.replace(' ',''),recipients,
-                         values.get('smtp_host','smtp.gmail.com'),int(values.get('smtp_port','465')))
+                         host,int(values.get('smtp_port',default_port)))
             settings.save(cache);return settings
         return saved
 
@@ -80,16 +87,40 @@ class MailSettings:
         try:os.replace(temporary,cache)
         finally:temporary.unlink(missing_ok=True)
 
-    def message(self,url,code,recipient):
-        if not re.fullmatch(r'https://[a-z0-9-]+\.trycloudflare\.com',url):raise ValueError('Lien Cloudflare invalide')
-        if not re.fullmatch(r'[A-Za-z0-9_-]{24}',code):raise ValueError('Code Nexus invalide')
+    def message(self,url,code,recipient,user=None):
+        if not re.fullmatch(r'https://[a-z0-9-]+\.trycloudflare\.com',url):raise ValueError('Invalid Cloudflare link')
+        if code is not None and not re.fullmatch(r'[A-Za-z0-9_-]{24}',code):raise ValueError('Invalid Nexus code')
         msg=EmailMessage();msg['From']=self.username;msg['To']=address(recipient)
-        msg['Subject']='Nexus View — votre nouveau lien de connexion'
+        msg['Subject']='Nexus View — your new connection link'
         msg['Date']=formatdate(localtime=True);msg['Message-ID']=make_msgid()
-        msg.set_content(f'Votre lien Nexus View est prêt.\n\nPC : {socket.gethostname()}\nLien : {url}\nCode de connexion Nexus : {code}\n\nCe code est celui de Nexus View, pas le mot de passe de votre compte Windows.\nLe lien précédent cesse de fonctionner après son remplacement.\nGardez ce message privé : le lien et le code permettent de contrôler ce PC.\n')
+        hostname=socket.gethostname()
+        if code is None:
+            instructions='Sign in with the credentials configured under Devices on the host PC.'
+            if user:
+                instructions=f'Username: {user}. Enter the password provided by the host.'
+            text_instructions=instructions+'\n'
+            html_instructions=f'<p>{escape(instructions)}</p>'
+        else:
+            text_instructions=(f'Nexus connection code: {code}\n\n'
+                               'Use the Nexus View code, not your Windows account password.\n'
+                               'The previous link stops working once it is replaced.\n'
+                               'Keep this message private: the link and code allow access to this PC.\n')
+            html_instructions=(f'<p>Nexus connection code: <strong>{escape(code)}</strong></p>'
+                               '<p>Use this code to connect to Nexus View. '
+                               'Keep this message private and use the newest link.</p>')
+        msg.set_content(f'Your Nexus View link is ready.\n\nPC: {hostname}\nLink: {url}\n\n{text_instructions}')
+        msg.add_alternative(
+            '<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#172536">'
+            '<h1 style="font-size:22px">Your Nexus View link is ready</h1>'
+            f'<p>PC: {escape(hostname)}</p>'
+            f'<p><a href="{escape(url)}" style="display:inline-block;padding:12px 20px;'
+            'border-radius:6px;background:#135a86;color:#fff;font-weight:bold">Open Nexus View</a></p>'
+            f'{html_instructions}</body></html>',
+            subtype='html',
+        )
         return msg
 
-    def send(self,url,code):
+    def send(self,url,code,user=None):
         recipients=tuple(self.recipients)
         if not recipients:return {'sent':0,'failed':0}
         result={'sent':0,'failed':0}
@@ -97,16 +128,23 @@ class MailSettings:
             smtp.login(self.username,self.password)
             for recipient in recipients:
                 try:
-                    smtp.send_message(self.message(url,code,recipient));result['sent']+=1
+                    smtp.send_message(self.message(url,code,recipient,user));result['sent']+=1
                 except (smtplib.SMTPException,OSError):result['failed']+=1
         context=ssl.create_default_context()
+        port=self.port
         if self.port==465:
-            with smtplib.SMTP_SSL(self.host,self.port,timeout=12,context=context) as smtp:
-                deliver(smtp)
-        else:
-            with smtplib.SMTP(self.host,self.port,timeout=12) as smtp:
-                smtp.ehlo();smtp.starttls(context=context);smtp.ehlo()
-                deliver(smtp)
+            try:
+                smtp=smtplib.SMTP_SSL(self.host,port,timeout=12,context=context)
+            except ssl.SSLCertVerificationError:
+                if self.host.casefold()!=GMAIL_HOST:raise
+                port=587
+            else:
+                with smtp:
+                    deliver(smtp)
+                return result
+        with smtplib.SMTP(self.host,port,timeout=12) as smtp:
+            smtp.ehlo();smtp.starttls(context=context);smtp.ehlo()
+            deliver(smtp)
         return result
 
 
@@ -121,36 +159,45 @@ class LinkMailer:
 
     def schedule(self,url):
         if not self.settings.recipients:
-            self.state.mail_status='Ajoutez les destinataires dans Connexion pour activer l’envoi.';return
+            self.state.mail_status='Add recipients under Connection to enable sending.';return
         if url in self.seen:return
         self.seen.add(url)
         task=asyncio.create_task(self.notify(url));self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
     async def notify(self,url):
-        self.state.mail_status='Lien créé · vérification avant envoi…'
+        self.state.mail_status='Link created · checking before sending…'
         for attempt in range(10):
             if self.state.public_url!=url:return
             def ready():
-                with urllib.request.urlopen(url,timeout=5) as response:return response.status==200
+                request=urllib.request.Request(url,method='HEAD')
+                with urllib.request.urlopen(request,timeout=5) as response:return response.status==200
             try:
                 if await asyncio.to_thread(ready):break
             except OSError:pass
             await asyncio.sleep(min(5,attempt+1))
         else:
-            self.state.mail_status='Envoi suspendu : le lien public ne répond pas encore.'
+            self.state.mail_status='Sending paused: the public link is not responding yet.'
             self.seen.discard(url);return
         if self.state.public_url!=url or not self.settings.recipients:return
-        self.state.mail_status='Envoi de l’e-mail en cours…'
+        self.state.mail_status='Sending email…'
         try:
-            result=await asyncio.to_thread(self.settings.send,url,self.state.token)
+            code=None if getattr(self.state,'web_auth',None) else self.state.token
+            auth=getattr(self.state,'web_auth',None)
+            args=(url,code,auth.credentials()[0]) if auth else (url,code)
+            result=await asyncio.to_thread(self.settings.send,*args)
             if self.state.public_url==url:
-                if result['failed']:self.state.mail_status=f"Envoi partiel : {result['sent']} réussi(s), {result['failed']} refusé(s)."
-                else:self.state.mail_status=f"E-mail envoyé à {result['sent']} destinataire(s) · lien et code Nexus"
+                if result['failed']:self.state.mail_status=f"Partial delivery: {result['sent']} sent, {result['failed']} rejected."
+                else:self.state.mail_status=f"Email sent to {result['sent']} recipient(s)"
         except smtplib.SMTPAuthenticationError:
-            self.state.mail_status='Gmail a refusé l’identification. Vérifiez la clé d’application dans .env.'
-        except (smtplib.SMTPException,OSError,ValueError):
-            self.state.mail_status='Échec de l’envoi de l’e-mail. Vérifiez la configuration et le réseau.'
+            self.state.mail_status='Gmail rejected authentication. Check the app password under Connection.'
+        except ssl.SSLCertVerificationError:
+            self.state.mail_status='Could not verify the mail server’s TLS certificate.'
+        except smtplib.SMTPResponseException as exc:
+            self.state.mail_status=f'The mail server rejected the message (SMTP {exc.smtp_code}).'
+        except (smtplib.SMTPException,OSError,ValueError) as exc:
+            logging.warning('Envoi du lien impossible (%s)',type(exc).__name__)
+            self.state.mail_status='Could not connect to the mail server. Check the server address and network connection.'
 
     async def close(self):
         for task in list(self.tasks):task.cancel()
